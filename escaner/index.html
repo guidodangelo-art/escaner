@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Escáner SIGR</title>
+<!--
+  Escáner de códigos de barras por foto para SIGR. Publicar esta carpeta completa ("escaner") con HTTPS
+  (GitHub Pages, Netlify, Cloudflare Pages…): Google Apps Script no permite usar la cámara dentro de su propia página.
+  Archivos: index.html, zxing-reader.js, zxing_reader.wasm (ZXing-C++ para WebAssembly, licencia MIT: zxing-wasm-LICENSE.txt).
+  No contiene datos ni claves. La foto se analiza en el propio teléfono; no se sube a ningún servidor.
+  Al elegir un código vuelve a SIGR con la dirección …/exec?scan=CODIGO&v=ingreso&inv=1. Solo vuelve a https://script.google.com/…
+-->
+<style>
+  :root { color-scheme: light dark; --bg:#12151c; --pan:#1b2029; --bor:#394255; --txt:#fff; --sub:#b7c0d1; --pri:#7db3ff; --ok:#69f0ae; --err:#ff8a80; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; background:var(--bg); color:var(--txt); font:16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  body { padding:env(safe-area-inset-top) 12px calc(16px + env(safe-area-inset-bottom)); max-width:640px; margin:0 auto; display:grid; gap:12px; align-content:start; }
+  h1 { font-size:18px; margin:12px 0 0; } p { margin:0; color:var(--sub); font-size:14px; }
+  [hidden] { display:none !important; }
+  .btn, button { display:block; width:100%; padding:14px 16px; font:inherit; font-size:16px; border-radius:10px; border:1px solid var(--bor); background:var(--pan); color:var(--txt); text-decoration:none; text-align:center; cursor:pointer; }
+  .btn.pri, button.pri { background:var(--pri); color:#0b1220; border-color:var(--pri); font-weight:700; } .btn.grande { padding:22px 16px; font-size:19px; }
+  .fila { display:flex; gap:8px; } .fila > * { flex:1; }
+  input[type=text] { width:100%; padding:12px; font-size:16px; border-radius:8px; border:1px solid var(--bor); background:var(--pan); color:var(--txt); min-width:0; }
+  #vista { background:#000; border-radius:12px; overflow:hidden; } #cv { width:100%; display:block; }
+  #estado { font-size:15px; } #estado.err { color:var(--err); } #estado.ok { color:var(--ok); }
+  .cod { text-align:left; display:grid; gap:2px; border-width:2px; } .cod .n { font-size:12px; color:var(--sub); } .cod .t { font-size:22px; font-weight:800; word-break:break-all; } .cod.sug { border-color:var(--ok); }
+  .cod .tag { font-size:12px; color:var(--ok); font-weight:700; }
+  .caja { border:2px solid var(--ok); border-radius:12px; padding:14px; display:grid; gap:10px; } .caja .t { font-size:26px; font-weight:800; word-break:break-all; }
+  .spin { display:inline-block; width:16px; height:16px; border:3px solid var(--bor); border-top-color:var(--pri); border-radius:50%; animation:g 0.8s linear infinite; vertical-align:-3px; margin-right:6px; } @keyframes g { to { transform:rotate(360deg); } }
+</style>
+</head>
+<body>
+  <h1>📷 Leer código de barras</h1>
+
+  <section id="inicio" style="display:grid;gap:10px">
+    <p>Saque una foto de la etiqueta con el código bien visible (sin reflejos y con buena luz). Se reconocen códigos en cualquier orientación, aunque haya más de uno en la foto.</p>
+    <label class="btn pri grande" for="foto">📷 Sacar foto de la etiqueta</label>
+    <input id="foto" type="file" accept="image/*" capture="environment" hidden>
+    <label class="btn" for="galeria">🖼 Elegir una foto de la galería</label>
+    <input id="galeria" type="file" accept="image/*" hidden>
+    <form id="manual" class="fila"><input type="text" id="codigo" placeholder="…o escriba el código" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="pri" style="width:auto">Usar</button></form>
+  </section>
+
+  <section id="resultado" hidden style="display:grid;gap:10px">
+    <div id="vista"><canvas id="cv"></canvas></div>
+    <div id="estado" role="status"></div>
+    <div id="lista" style="display:grid;gap:8px"></div>
+    <div id="acciones" class="fila">
+      <label class="btn" for="foto">📷 Otra foto</label>
+    </div>
+  </section>
+
+  <a class="btn" id="volver">Cancelar y volver a SIGR</a>
+  <p id="error" style="color:var(--err)"></p>
+
+<script src="zxing-reader.js"></script>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var q = new URLSearchParams(location.search);
+  var vista = ['inventario', 'ingreso', 'egreso'].indexOf(q.get('v')) >= 0 ? q.get('v') : 'inventario';
+  var inv = /^\d{1,3}$/.test(q.get('inv') || '') ? q.get('inv') : '';
+
+  // Seguridad: solo se vuelve a una dirección de Apps Script (https://script.google.com/…)
+  var destino = null;
+  try { var u = new URL(q.get('volver') || ''); if (u.protocol === 'https:' && u.hostname === 'script.google.com') destino = u; } catch (e) { destino = null; }
+  if (!destino) {
+    $('error').textContent = 'Dirección de retorno inválida. Abra esta página desde el botón de cámara de SIGR.';
+    $('inicio').hidden = true; $('volver').hidden = true;
+    return;
+  }
+  $('volver').href = destino.href;
+
+  var yaVolvio = false;
+  function volverConCodigo(code) {
+    code = String(code || '').trim().slice(0, 64);
+    if (!code || yaVolvio) return;
+    yaVolvio = true;
+    var d = new URL(destino.href);
+    d.searchParams.set('scan', code); d.searchParams.set('v', vista); if (inv) d.searchParams.set('inv', inv);
+    location.href = d.href;
+  }
+  $('manual').onsubmit = function (e) { e.preventDefault(); volverConCodigo($('codigo').value); };
+
+  var FORMATOS = ['Code128', 'Code39', 'Code93', 'EAN13', 'EAN8', 'UPCA', 'UPCE', 'ITF', 'Codabar', 'QRCode', 'DataMatrix'];
+  var NOMBRES = { Code128: 'Code 128', Code39: 'Code 39', Code93: 'Code 93', EAN13: 'EAN-13', EAN8: 'EAN-8', UPCA: 'UPC-A', UPCE: 'UPC-E', ITF: 'ITF', Codabar: 'Codabar', QRCode: 'QR', DataMatrix: 'DataMatrix' };
+  var wasmListo = false;
+  function prepararWasm() {
+    if (wasmListo) return;
+    // El .wasm se sirve desde esta misma carpeta (no depende de ningún CDN)
+    ZXingWASM.prepareZXingModule({ overrides: { locateFile: function (ruta, prefijo) { return /\.wasm$/.test(ruta) ? new URL('zxing_reader.wasm', location.href).href : prefijo + ruta; } }, fireImmediately: true });
+    wasmListo = true;
+  }
+
+  function estado(t, c, spin) { var e = $('estado'); e.className = c || ''; e.textContent = ''; if (spin) { var s = document.createElement('span'); s.className = 'spin'; e.appendChild(s); } e.appendChild(document.createTextNode(t)); }
+  function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+  // Largo del código de barras = lado más largo de su recuadro (sirve aunque la etiqueta esté girada)
+  function largo(p) { var P = p.position; return Math.max(dist(P.topLeft, P.topRight), dist(P.topRight, P.bottomRight), dist(P.bottomRight, P.bottomLeft), dist(P.bottomLeft, P.topLeft)); }
+
+  function cargarImagen(file) {
+    if (window.createImageBitmap) return createImageBitmap(file); // aplica la orientación de la foto
+    return new Promise(function (res, rej) { var img = new Image(); img.onload = function () { res(img); }; img.onerror = function () { rej(new Error('No se pudo leer la imagen')); }; img.src = URL.createObjectURL(file); });
+  }
+
+  async function procesar(file) {
+    $('inicio').hidden = true; $('resultado').hidden = false; $('lista').textContent = ''; $('error').textContent = '';
+    estado('Analizando la foto…', '', true);
+    var cv = $('cv'), ctx = cv.getContext('2d');
+    try {
+      prepararWasm();
+      var img = await cargarImagen(file);
+      var w = img.width || img.naturalWidth, h = img.height || img.naturalHeight;
+      var k = Math.min(1, 4096 / Math.max(w, h));
+      var W = Math.round(w * k), H = Math.round(h * k);
+      cv.width = W; cv.height = H;
+      ctx.drawImage(img, 0, 0, W, H);
+      var datos = ctx.getImageData(0, 0, W, H);
+      var res = await ZXingWASM.readBarcodes(datos, { formats: FORMATOS, tryHarder: true, tryRotate: true, tryInvert: false, tryDownscale: true, maxNumberOfSymbols: 10 });
+      var vistos = {};
+      var cods = res.filter(function (r) { return r.isValid && r.text && !vistos[r.text] && (vistos[r.text] = true); });
+      cods.sort(function (a, b) { return largo(b) - largo(a); }); // el más largo primero
+      mostrar(cods, ctx, W, H);
+    } catch (e) {
+      estado('No se pudo analizar la foto: ' + (e && e.message || e), 'err');
+    }
+  }
+
+  function dibujar(ctx, cods, W, H, elegido) {
+    var grosor = Math.max(4, Math.round(W / 250));
+    cods.forEach(function (c, i) {
+      var P = c.position, ok = elegido == null || elegido === i;
+      ctx.lineWidth = grosor; ctx.strokeStyle = ok ? '#69f0ae' : '#ffb454';
+      ctx.beginPath(); ctx.moveTo(P.topLeft.x, P.topLeft.y); ctx.lineTo(P.topRight.x, P.topRight.y); ctx.lineTo(P.bottomRight.x, P.bottomRight.y); ctx.lineTo(P.bottomLeft.x, P.bottomLeft.y); ctx.closePath(); ctx.stroke();
+      var fs = Math.round(W / 22); ctx.font = 'bold ' + fs + 'px system-ui'; ctx.fillStyle = ok ? '#69f0ae' : '#ffb454';
+      var xs = [P.topLeft.x, P.topRight.x, P.bottomRight.x, P.bottomLeft.x], ys = [P.topLeft.y, P.topRight.y, P.bottomRight.y, P.bottomLeft.y];
+      ctx.fillText(String(i + 1), Math.max(2, Math.min.apply(null, xs) - fs), Math.max(fs, Math.min.apply(null, ys) - 6));
+    });
+  }
+
+  function mostrar(cods, ctx, W, H) {
+    var lista = $('lista');
+    dibujar(ctx, cods, W, H);
+    if (!cods.length) { estado('No se reconoció ningún código. Acérquese para que el código ocupe buena parte de la foto, con buena luz y sin reflejos, y pruebe otra vez.', 'err'); return; }
+    if (cods.length === 1) {
+      estado('Se reconoció 1 código. Confirme que es el correcto:', 'ok');
+      var caja = document.createElement('div'); caja.className = 'caja';
+      var t = document.createElement('div'); t.className = 't'; t.textContent = cods[0].text;
+      var f = document.createElement('div'); f.className = 'n'; f.style.color = 'var(--sub)'; f.textContent = NOMBRES[cods[0].format] || cods[0].format;
+      var ok = document.createElement('button'); ok.className = 'pri'; ok.id = 'confirmar'; ok.textContent = '✔ Usar este código y volver a SIGR';
+      ok.onclick = function () { volverConCodigo(cods[0].text); };
+      caja.appendChild(t); caja.appendChild(f); caja.appendChild(ok); lista.appendChild(caja);
+      return;
+    }
+    estado('Se reconocieron ' + cods.length + ' códigos. Elija cuál usar (el más largo suele ser el número de parte):', 'ok');
+    cods.forEach(function (c, i) {
+      var b = document.createElement('button'); b.className = 'cod' + (i === 0 ? ' sug' : ''); b.type = 'button';
+      var n = document.createElement('span'); n.className = 'n'; n.textContent = 'Código ' + (i + 1) + ' · ' + (NOMBRES[c.format] || c.format);
+      var t = document.createElement('span'); t.className = 't'; t.textContent = c.text;
+      b.appendChild(n); b.appendChild(t);
+      if (i === 0) { var g = document.createElement('span'); g.className = 'tag'; g.textContent = '★ Sugerido: el más largo'; b.appendChild(g); }
+      b.onclick = function () { volverConCodigo(c.text); };
+      lista.appendChild(b);
+    });
+  }
+
+  function alElegir(e) { var f = e.target.files && e.target.files[0]; e.target.value = ''; if (f) procesar(f); }
+  $('foto').onchange = alElegir; $('galeria').onchange = alElegir;
+})();
+</script>
+</body>
+</html>
